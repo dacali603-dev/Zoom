@@ -36,8 +36,8 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
-import androidx.camera.core.ResolutionSelector
-import androidx.camera.core.AspectRatio
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -377,7 +377,7 @@ class MainActivity : AppCompatActivity() {
         val (lensLabel, selector) = backCameraSelectors[currentLensIndex]
 
         val resolutionSelector = ResolutionSelector.Builder()
-            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALL_AUTO_STRATEGY)
             .build()
 
         val preview = Preview.Builder()
@@ -408,7 +408,6 @@ class MainActivity : AppCompatActivity() {
             if (zoomState != null) {
                 minZoom = zoomState.minZoomRatio
                 hardwareMaxZoom = zoomState.maxZoomRatio
-                // سقف منطقي لتقليل التشويش العشوائي؛ نعتمد على عدسة التجميد عالية الدقة للتفاصيل
                 uiMaxZoom = hardwareMaxZoom.coerceAtLeast(6f).coerceAtMost(12f)
                 currentZoom = currentZoom.coerceIn(minZoom, uiMaxZoom)
                 val progress = ((currentZoom - minZoom) / (uiMaxZoom - minZoom).coerceAtLeast(0.01f) * 1000f)
@@ -441,7 +440,6 @@ class MainActivity : AppCompatActivity() {
         if (!isFrozen) {
             val hwRatio = ratio.coerceIn(minZoom, hardwareMaxZoom)
             camera?.cameraControl?.setZoomRatio(hwRatio)
-            // لا نضاعف المعاينة الرقمية فوق حد النظام حتى لا تزداد الضبابية
             previewView.scaleX = 1f
             previewView.scaleY = 1f
         } else {
@@ -496,7 +494,6 @@ class MainActivity : AppCompatActivity() {
                         isCapturingFreeze = false
                         freezeBtn.isEnabled = true
                         freezeBtn.text = "تجميد HQ"
-                        // fallback سريع من المعاينة إذا فشل الالتقاط
                         val fallback = previewView.bitmap ?: return@runOnUiThread
                         frozenBitmap = fallback
                         isFrozen = true
