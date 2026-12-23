@@ -4,12 +4,14 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.hardware.camera2.CameraCharacteristics
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
@@ -24,13 +26,18 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.ResolutionSelector
+import androidx.camera.core.AspectRatio
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -41,24 +48,32 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
     private lateinit var frozenImageView: ImageView
+    private lateinit var infoText: TextView
     private lateinit var zoomText: TextView
     private lateinit var zoomSeekBar: SeekBar
     private lateinit var freezeBtn: Button
+    private lateinit var lensBtn: Button
     private lateinit var torchBtn: Button
     private lateinit var nightBtn: Button
     private lateinit var bwBtn: Button
     private lateinit var saveBtn: Button
 
+    private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+
+    private var backCameraSelectors: List<Pair<String, CameraSelector>> = emptyList()
+    private var currentLensIndex = 0
+
     private var isFrozen = false
+    private var isCapturingFreeze = false
     private var torchEnabled = false
     private var nightMode = false
     private var highContrastBw = false
 
     private var minZoom = 1f
     private var hardwareMaxZoom = 5f
-    private var uiMaxZoom = 25f
+    private var uiMaxZoom = 12f
     private var currentZoom = 1f
     private var frozenBitmap: Bitmap? = null
 
@@ -70,7 +85,7 @@ class MainActivity : AppCompatActivity() {
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
-                startCamera()
+                initCameraProviderAndStart()
             } else {
                 Toast.makeText(this, "يلزم منح صلاحية الكاميرا", Toast.LENGTH_LONG).show()
             }
@@ -85,7 +100,7 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
         ) {
-            startCamera()
+            initCameraProviderAndStart()
         } else {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -154,13 +169,30 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        infoText = TextView(this).apply {
+            text = "العدسة: افتراضي"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#99000000"))
+            setPadding(24, 10, 24, 10)
+            textSize = 12f
+            val params = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                setMargins(16, 16, 16, 16)
+            }
+            layoutParams = params
+        }
+
         viewport.addView(previewView)
         viewport.addView(frozenImageView)
+        viewport.addView(infoText)
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#1E1E1E"))
-            setPadding(32, 24, 32, 32)
+            setPadding(32, 22, 32, 32)
         }
 
         val zoomHeader = LinearLayout(this).apply {
@@ -169,9 +201,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         val zoomLabel = TextView(this).apply {
-            text = "مستوى التكبير"
+            text = "التكبير (الحد البصري/النظامي يحدد الوضوح)"
             setTextColor(Color.parseColor("#E0E0E0"))
-            textSize = 15f
+            textSize = 13f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -199,30 +231,33 @@ class MainActivity : AppCompatActivity() {
 
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 16, 0, 0)
+            setPadding(0, 14, 0, 0)
         }
 
-        freezeBtn = makeButton("تجميد") { toggleFreeze() }
+        freezeBtn = makeButton("تجميد HQ") { toggleFreezeHighRes() }
+        lensBtn = makeButton("تبديل العدسة") { switchLens() }
         torchBtn = makeButton("الفلاش") { toggleTorch() }
-        saveBtn = makeButton("حفظ") { savePhoto() }
 
         row1.addView(freezeBtn)
         row1.addView(space())
-        row1.addView(torchBtn)
+        row1.addView(lensBtn)
         row1.addView(space())
-        row1.addView(saveBtn)
+        row1.addView(torchBtn)
 
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 12, 0, 0)
+            setPadding(0, 10, 0, 0)
         }
 
         nightBtn = makeButton("وضع ليلي") { toggleNightMode() }
         bwBtn = makeButton("تباين عالٍ") { toggleHighContrastBw() }
+        saveBtn = makeButton("حفظ") { savePhoto() }
 
         row2.addView(nightBtn)
         row2.addView(space())
         row2.addView(bwBtn)
+        row2.addView(space())
+        row2.addView(saveBtn)
 
         panel.addView(zoomHeader)
         panel.addView(zoomSeekBar)
@@ -245,15 +280,59 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun space() = TextView(this).apply {
-        layoutParams = LinearLayout.LayoutParams(14, 1)
+        layoutParams = LinearLayout.LayoutParams(12, 1)
+    }
+
+    private fun initCameraProviderAndStart() {
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+        providerFuture.addListener({
+            val provider = providerFuture.get()
+            cameraProvider = provider
+            discoverBackCameras(provider)
+            bindCamera()
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun discoverBackCameras(provider: ProcessCameraProvider) {
+        val list = mutableListOf<Pair<String, CameraSelector>>()
+        val backInfos = provider.availableCameraInfos.filter { info ->
+            try {
+                info.lensFacing == CameraSelector.LENS_FACING_BACK
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        backInfos.forEachIndexed { index, info ->
+            val camera2Info = Camera2CameraInfo.from(info)
+            val id = camera2Info.cameraId
+            val focalLengths = camera2Info.getCameraCharacteristic(
+                CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
+            )
+            val maxFocal = focalLengths?.maxOrNull() ?: 0f
+            val label = "عدسة ${index + 1} (${String.format("%.1fmm", maxFocal)})"
+
+            val selector = CameraSelector.Builder()
+                .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == id } }
+                .build()
+            list.add(label to selector)
+        }
+
+        backCameraSelectors = if (list.isNotEmpty()) {
+            list
+        } else {
+            listOf("خلفي افتراضي" to CameraSelector.DEFAULT_BACK_CAMERA)
+        }
+        currentLensIndex = 0
     }
 
     private fun buildColorMatrix(): ColorMatrix {
         val cm = ColorMatrix()
         if (highContrastBw) {
             val sat = ColorMatrix().apply { setSaturation(0f) }
-            val contrast = if (nightMode) 1.65f else 1.45f
-            val brightness = if (nightMode) 45f else 10f
+            val contrast = if (nightMode) 1.35f else 1.4f
+            val brightness = if (nightMode) 20f else 8f
             val translate = (-0.5f * contrast + 0.5f) * 255f + brightness
             val cMatrix = ColorMatrix(
                 floatArrayOf(
@@ -266,14 +345,14 @@ class MainActivity : AppCompatActivity() {
             cm.postConcat(sat)
             cm.postConcat(cMatrix)
         } else if (nightMode) {
-            val contrast = 1.25f
-            val brightness = 55f
+            val contrast = 1.12f
+            val brightness = 28f
             val translate = (-0.5f * contrast + 0.5f) * 255f + brightness
             cm.set(
                 floatArrayOf(
                     contrast, 0f, 0f, 0f, translate,
                     0f, contrast, 0f, 0f, translate,
-                    0f, 0f, contrast * 0.95f, 0f, translate,
+                    0f, 0f, contrast, 0f, translate,
                     0f, 0f, 0f, 1f, 0f
                 )
             )
@@ -284,53 +363,75 @@ class MainActivity : AppCompatActivity() {
     private fun applyColorFilters() {
         val matrix = buildColorMatrix()
         val filter = ColorMatrixColorFilter(matrix)
-
-        val paint = Paint().apply { colorFilter = filter }
-        previewView.setLayerType(LinearLayout.LAYER_TYPE_HARDWARE, paint)
-        frozenImageView.colorFilter = filter
+        val hasFilter = nightMode || highContrastBw
+        val paint = if (hasFilter) Paint().apply { colorFilter = filter } else null
+        previewView.setLayerType(
+            if (hasFilter) LinearLayout.LAYER_TYPE_HARDWARE else LinearLayout.LAYER_TYPE_NONE,
+            paint
+        )
+        frozenImageView.colorFilter = if (hasFilter) filter else null
     }
 
-    private fun startCamera() {
-        val providerFuture = ProcessCameraProvider.getInstance(this)
-        providerFuture.addListener({
-            val cameraProvider = providerFuture.get()
+    private fun bindCamera() {
+        val provider = cameraProvider ?: return
+        val (lensLabel, selector) = backCameraSelectors[currentLensIndex]
 
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
+        val resolutionSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .build()
+
+        val preview = Preview.Builder()
+            .setResolutionSelector(resolutionSelector)
+            .build()
+            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+        val captureMode = if (nightMode) {
+            ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+        } else {
+            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+        }
+
+        imageCapture = ImageCapture.Builder()
+            .setResolutionSelector(resolutionSelector)
+            .setCaptureMode(captureMode)
+            .build()
+
+        try {
+            provider.unbindAll()
+            camera = provider.bindToLifecycle(this, selector, preview, imageCapture)
+
+            if (torchEnabled && camera?.cameraInfo?.hasFlashUnit() == true) {
+                camera?.cameraControl?.enableTorch(true)
             }
 
-            val captureMode = if (nightMode) {
-                ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-            } else {
-                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+            val zoomState = camera?.cameraInfo?.zoomState?.value
+            if (zoomState != null) {
+                minZoom = zoomState.minZoomRatio
+                hardwareMaxZoom = zoomState.maxZoomRatio
+                // سقف منطقي لتقليل التشويش العشوائي؛ نعتمد على عدسة التجميد عالية الدقة للتفاصيل
+                uiMaxZoom = hardwareMaxZoom.coerceAtLeast(6f).coerceAtMost(12f)
+                currentZoom = currentZoom.coerceIn(minZoom, uiMaxZoom)
+                val progress = ((currentZoom - minZoom) / (uiMaxZoom - minZoom).coerceAtLeast(0.01f) * 1000f)
+                    .toInt().coerceIn(0, 1000)
+                zoomSeekBar.progress = progress
+                applyZoom(currentZoom)
             }
 
-            imageCapture = ImageCapture.Builder()
-                .setCaptureMode(captureMode)
-                .build()
+            infoText.text = "$lensLabel | أقصى عتادي: ${String.format("%.1f×", hardwareMaxZoom)}"
+            applyColorFilters()
+        } catch (e: Exception) {
+            Toast.makeText(this, "تعذر تشغيل الكاميرا", Toast.LENGTH_SHORT).show()
+        }
+    }
 
-            val selector = CameraSelector.DEFAULT_BACK_CAMERA
-
-            try {
-                cameraProvider.unbindAll()
-                camera = cameraProvider.bindToLifecycle(this, selector, preview, imageCapture)
-
-                if (torchEnabled && camera?.cameraInfo?.hasFlashUnit() == true) {
-                    camera?.cameraControl?.enableTorch(true)
-                }
-
-                val zoomState = camera?.cameraInfo?.zoomState?.value
-                if (zoomState != null) {
-                    minZoom = zoomState.minZoomRatio
-                    hardwareMaxZoom = zoomState.maxZoomRatio
-                    uiMaxZoom = hardwareMaxZoom.coerceAtLeast(15f).coerceAtMost(30f)
-                    applyZoom(currentZoom.coerceIn(minZoom, uiMaxZoom))
-                }
-                applyColorFilters()
-            } catch (e: Exception) {
-                Toast.makeText(this, "تعذر تشغيل الكاميرا", Toast.LENGTH_SHORT).show()
-            }
-        }, ContextCompat.getMainExecutor(this))
+    private fun switchLens() {
+        if (backCameraSelectors.size <= 1) {
+            Toast.makeText(this, "لا توجد عدسات خلفية إضافية متاحة", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isFrozen) unfreeze()
+        currentLensIndex = (currentLensIndex + 1) % backCameraSelectors.size
+        bindCamera()
     }
 
     private fun applyZoom(ratio: Float) {
@@ -340,45 +441,100 @@ class MainActivity : AppCompatActivity() {
         if (!isFrozen) {
             val hwRatio = ratio.coerceIn(minZoom, hardwareMaxZoom)
             camera?.cameraControl?.setZoomRatio(hwRatio)
-
-            val extraScale = if (ratio > hardwareMaxZoom) ratio / hardwareMaxZoom else 1f
-            previewView.scaleX = extraScale
-            previewView.scaleY = extraScale
+            // لا نضاعف المعاينة الرقمية فوق حد النظام حتى لا تزداد الضبابية
+            previewView.scaleX = 1f
+            previewView.scaleY = 1f
         } else {
-            frozenBitmap?.let { bmp ->
-                val scale = (ratio / minZoom).coerceIn(1f, 8f)
+            frozenBitmap?.let {
+                val scale = (ratio / minZoom).coerceIn(1f, 6f)
                 frozenImageView.scaleX = scale
                 frozenImageView.scaleY = scale
-                frozenImageView.setImageBitmap(bmp)
             }
         }
     }
 
-    private fun toggleFreeze() {
-        if (!isFrozen) {
-            val bitmap = previewView.bitmap ?: return
-            frozenBitmap = bitmap
-            isFrozen = true
-            previewView.scaleX = 1f
-            previewView.scaleY = 1f
-            frozenImageView.translationX = 0f
-            frozenImageView.translationY = 0f
-            frozenImageView.setImageBitmap(bitmap)
-            frozenImageView.visibility = ImageView.VISIBLE
-            previewView.visibility = ImageView.GONE
-            freezeBtn.text = "إلغاء التجميد"
-            applyZoom(currentZoom)
-        } else {
-            isFrozen = false
-            frozenBitmap = null
-            frozenImageView.scaleX = 1f
-            frozenImageView.scaleY = 1f
-            frozenImageView.translationX = 0f
-            frozenImageView.translationY = 0f
-            frozenImageView.visibility = ImageView.GONE
-            previewView.visibility = ImageView.VISIBLE
-            freezeBtn.text = "تجميد"
-            applyZoom(currentZoom)
+    private fun toggleFreezeHighRes() {
+        if (isFrozen) {
+            unfreeze()
+            return
+        }
+        if (isCapturingFreeze) return
+        val capture = imageCapture ?: return
+
+        isCapturingFreeze = true
+        freezeBtn.isEnabled = false
+        freezeBtn.text = "جاري الالتقاط..."
+
+        capture.takePicture(
+            cameraExecutor,
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val bitmap = imageProxyToBitmap(image)
+                    image.close()
+                    runOnUiThread {
+                        isCapturingFreeze = false
+                        freezeBtn.isEnabled = true
+                        if (bitmap != null) {
+                            frozenBitmap = bitmap
+                            isFrozen = true
+                            frozenImageView.translationX = 0f
+                            frozenImageView.translationY = 0f
+                            frozenImageView.setImageBitmap(bitmap)
+                            frozenImageView.visibility = ImageView.VISIBLE
+                            previewView.visibility = ImageView.GONE
+                            freezeBtn.text = "إلغاء التجميد"
+                            applyZoom(currentZoom)
+                        } else {
+                            freezeBtn.text = "تجميد HQ"
+                            Toast.makeText(this@MainActivity, "تعذر قراءة الصورة", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    runOnUiThread {
+                        isCapturingFreeze = false
+                        freezeBtn.isEnabled = true
+                        freezeBtn.text = "تجميد HQ"
+                        // fallback سريع من المعاينة إذا فشل الالتقاط
+                        val fallback = previewView.bitmap ?: return@runOnUiThread
+                        frozenBitmap = fallback
+                        isFrozen = true
+                        frozenImageView.translationX = 0f
+                        frozenImageView.translationY = 0f
+                        frozenImageView.setImageBitmap(fallback)
+                        frozenImageView.visibility = ImageView.VISIBLE
+                        previewView.visibility = ImageView.GONE
+                        freezeBtn.text = "إلغاء التجميد"
+                        applyZoom(currentZoom)
+                    }
+                }
+            }
+        )
+    }
+
+    private fun unfreeze() {
+        isFrozen = false
+        frozenBitmap = null
+        frozenImageView.scaleX = 1f
+        frozenImageView.scaleY = 1f
+        frozenImageView.translationX = 0f
+        frozenImageView.translationY = 0f
+        frozenImageView.visibility = ImageView.GONE
+        previewView.visibility = ImageView.VISIBLE
+        freezeBtn.text = "تجميد HQ"
+        applyZoom(currentZoom)
+    }
+
+    private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+        return try {
+            val buffer = image.planes[0].buffer
+            val bytes = ByteArray(buffer.remaining())
+            buffer.get(bytes)
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            rotateBitmap(decoded, image.imageInfo.rotationDegrees.toFloat())
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -391,57 +547,43 @@ class MainActivity : AppCompatActivity() {
         torchEnabled = !torchEnabled
         cam.cameraControl.enableTorch(torchEnabled)
         torchBtn.text = if (torchEnabled) "إطفاء الفلاش" else "الفلاش"
-        torchBtn.setBackgroundColor(
-            Color.parseColor(if (torchEnabled) "#26486B" else "#2C2C2C")
-        )
+        torchBtn.setBackgroundColor(Color.parseColor(if (torchEnabled) "#26486B" else "#2C2C2C"))
     }
 
     private fun toggleNightMode() {
         nightMode = !nightMode
         nightBtn.text = if (nightMode) "الوضع العادي" else "وضع ليلي"
-        nightBtn.setBackgroundColor(
-            Color.parseColor(if (nightMode) "#26486B" else "#2C2C2C")
-        )
-        applyColorFilters()
-        startCamera()
-        Toast.makeText(
-            this,
-            if (nightMode) "تم تفعيل الوضع الليلي (جودة أعلى للالتقاط)" else "تم إيقاف الوضع الليلي",
-            Toast.LENGTH_SHORT
-        ).show()
+        nightBtn.setBackgroundColor(Color.parseColor(if (nightMode) "#26486B" else "#2C2C2C"))
+        bindCamera()
     }
 
     private fun toggleHighContrastBw() {
         highContrastBw = !highContrastBw
         bwBtn.text = if (highContrastBw) "ألوان طبيعية" else "تباين عالٍ"
-        bwBtn.setBackgroundColor(
-            Color.parseColor(if (highContrastBw) "#26486B" else "#2C2C2C")
-        )
+        bwBtn.setBackgroundColor(Color.parseColor(if (highContrastBw) "#26486B" else "#2C2C2C"))
         applyColorFilters()
     }
 
     private fun savePhoto() {
         if (isFrozen && frozenBitmap != null) {
-            val filtered = applyBitmapColorMatrix(frozenBitmap!!)
-            saveBitmapToGallery(filtered)
+            saveBitmapToGallery(applyBitmapColorMatrix(frozenBitmap!!))
             return
         }
-
         val capture = imageCapture ?: return
         capture.takePicture(
             cameraExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    val bitmap = image.toBitmap()
-                    val rotated = rotateBitmap(bitmap, image.imageInfo.rotationDegrees.toFloat())
-                    val filtered = applyBitmapColorMatrix(rotated)
+                    val bmp = imageProxyToBitmap(image)
                     image.close()
-                    runOnUiThread { saveBitmapToGallery(filtered) }
+                    if (bmp != null) {
+                        runOnUiThread { saveBitmapToGallery(applyBitmapColorMatrix(bmp)) }
+                    }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
                     runOnUiThread {
-                        Toast.makeText(this@MainActivity, "فشل التقاط الصورة", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "فشل حفظ الصورة", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -452,9 +594,7 @@ class MainActivity : AppCompatActivity() {
         if (!nightMode && !highContrastBw) return source
         val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
-        val paint = Paint().apply {
-            colorFilter = ColorMatrixColorFilter(buildColorMatrix())
-        }
+        val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(buildColorMatrix()) }
         canvas.drawBitmap(source, 0f, 0f, paint)
         return output
     }
@@ -473,13 +613,7 @@ class MainActivity : AppCompatActivity() {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraMagnifier")
             }
         }
-
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri == null) {
-            Toast.makeText(this, "تعذر إنشاء ملف الحفظ", Toast.LENGTH_SHORT).show()
-            return
-        }
-
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
         contentResolver.openOutputStream(uri)?.use { out ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
         }
