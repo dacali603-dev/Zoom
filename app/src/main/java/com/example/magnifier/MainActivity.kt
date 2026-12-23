@@ -36,8 +36,6 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -376,12 +374,7 @@ class MainActivity : AppCompatActivity() {
         val provider = cameraProvider ?: return
         val (lensLabel, selector) = backCameraSelectors[currentLensIndex]
 
-        val resolutionSelector = ResolutionSelector.Builder()
-            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALL_AUTO_STRATEGY)
-            .build()
-
         val preview = Preview.Builder()
-            .setResolutionSelector(resolutionSelector)
             .build()
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
@@ -392,7 +385,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         imageCapture = ImageCapture.Builder()
-            .setResolutionSelector(resolutionSelector)
             .setCaptureMode(captureMode)
             .build()
 
